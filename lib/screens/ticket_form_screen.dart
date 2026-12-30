@@ -148,9 +148,18 @@ class _TicketFormScreenState extends State<TicketFormScreen> {
         result[def.fieldKey] = _values[def.fieldKey] ?? '';
       }
     }
+        if (result.containsKey('net_weight')) {
+      result['net_weight'] = _netWeight();
+    }
     return result;
   }
-
+  /// İki tartım arasındaki fark; biri boşsa boş döner.
+  String _netWeight() {
+    final first = int.tryParse(_values['first_weight'] ?? '');
+    final second = int.tryParse(_values['second_weight'] ?? '');
+    if (first == null || second == null) return '';
+    return (first - second).abs().toString();
+  }
   Future<void> _save(AppDataProvider provider) async {
     if ((_values['plate_number'] ?? '').trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -393,7 +402,23 @@ class _TicketFormScreenState extends State<TicketFormScreen> {
     }
     final def = provider.fieldByKey[item.fieldKey];
     if (def == null) return const SizedBox.shrink();
-
+    if (def.fieldKey == 'net_weight') {
+      final net = _netWeight();
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: InputDecorator(
+          isEmpty: net.isEmpty,
+          decoration: InputDecoration(
+            labelText: displayFieldLabel(def.label, def.labelUppercase),
+            border: const OutlineInputBorder(),
+            suffixText: 'KG',
+            isDense: true,
+            contentPadding: _fieldContentPadding,
+          ),
+          child: Text(net),
+        ),
+      );
+    }
     switch (def.type) {
       case FieldValueType.datetime:
         return _buildDateTimeTile(def, dateOnly: false);
@@ -472,7 +497,10 @@ class _TicketFormScreenState extends State<TicketFormScreen> {
         ),
         keyboardType: TextInputType.number,
         inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-        onChanged: (v) => _values[def.fieldKey] = v,
+                onChanged: (v) {
+          _values[def.fieldKey] = v;
+          if (isWeight) setState(() {}); // NET anında güncellensin
+        },
       ),
     );
   }

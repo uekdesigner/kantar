@@ -84,6 +84,8 @@ class TicketLayoutItem {
       'operator_name',
       null, // boşluk
       'first_weight',
+            'second_weight',
+      'net_weight',
     ];
     return List.generate(
       order.length,
