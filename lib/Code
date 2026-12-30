@@ -1,0 +1,2839 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import '../models/company_profile_model.dart';
+import '../models/field_definition_model.dart';
+import '../models/ticket_layout_item_model.dart';
+import '../models/ticket_model.dart';
+
+/// Tüm veritabanı erişimini tek noktadan yöneten singleton yardımcı sınıf.
+///
+/// Masaüstü (Windows/Linux/macOS) platformlarda sqflite'ın varsayılan
+/// motoru çalışmadığı için `sqflite_common_ffi` ile FFI tabanlı motora
+/// geçiliyor; mobilde (Android/iOS) standart sqflite motoru kullanılıyor.
+class DatabaseHelper {
+  DatabaseHelper._internal();
+  static final DatabaseHelper instance = DatabaseHelper._internal();
+
+  static Database? _db;
+
+  Future<Database> get database async {
+    _db ??= await _initDatabase();
+    return _db!;
+  }
+
+  Future<Database> _initDatabase() async {
+    if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+    }
+
+    final documentsDir = await getApplicationDocumentsDirectory();
+    final dbPath = join(documentsDir.path, 'kantar_fisi.db');
+
+    return openDatabase(
+      dbPath,
+      version: 3,
+      onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
+    );
+  }
+
+  /// Şema her değiştiğinde (yeni sütun/tablo eklendiğinde) buraya yeni bir
+  /// `if (oldVersion < X)` bloğu eklenir ve yukarıdaki `version:` değeri
+  /// artırılır. Bu sayede kullanıcı uygulamayı SİLMEDEN, var olan
+  /// verisini kaybetmeden güncellemeleri alır.
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      await db.execute(
+        'ALTER TABLE company_settings ADD COLUMN weight_unit_uppercase INTEGER NOT NULL DEFAULT 1',
+      );
+    }
+    if (oldVersion < 3) {
+      // v3: Tekli "company_settings" satırı yerine çoklu "company_profiles"
+      // tablosuna geçildi (birden fazla şirket profili desteği).
+      await db.execute('''
+        CREATE TABLE company_profiles (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          profile_name TEXT NOT NULL,
+          header_text TEXT NOT NULL,
+          header_alignment TEXT NOT NULL,
+          header_font_family TEXT NOT NULL,
+          header_font_size REAL NOT NULL,
+          header_bold INTEGER NOT NULL,
+          body_font_family TEXT NOT NULL,
+          body_font_size REAL NOT NULL,
+          body_bold INTEGER NOT NULL,
+          divider_style TEXT NOT NULL,
+          pdf_page_size TEXT NOT NULL,
+          weight_unit_uppercase INTEGER NOT NULL DEFAULT 1,
+          is_active INTEGER NOT NULL DEFAULT 0
+        )
+      ''');
+
+      // Eski tek satırlık company_settings verisi varsa, onu ilk profil
+      // olarak taşı (kullanıcı hiçbir veri kaybetmesin diye).
+      final oldRows = await db.query('company_settings');
+      if (oldRows.isNotEmpty) {
+        final old = oldRows.first;
+        final headerText = [
+          old['company_title'],
+          old['company_address'],
+          'TEL: ${old['company_phone']}',
+        ].whereType<String>().join('\n');
+
+        await db.insert('company_profiles', {
+          'profile_name': (old['company_title'] as String?) ?? 'Varsayılan Şirket',
+          'header_text': headerText,
+          'header_alignment': 'center',
+          'header_font_family': old['header_font_family'],
+          'header_font_size': old['header_font_size'],
+          'header_bold': old['header_bold'],
+          'body_font_family': old['body_font_family'],
+          'body_font_size': old['body_font_size'],
+          'body_bold': old['body_bold'],
+          'divider_style': old['divider_style'],
+          'pdf_page_size': old['pdf_page_size'],
+          'weight_unit_uppercase': old['weight_unit_uppercase'] ?? 1,
+          'is_active': 1,
+        });
+      } else {
+        await db.insert('company_profiles', CompanyProfile.defaults().toMap());
+      }
+
+      await db.execute('DROP TABLE IF EXISTS company_settings');
+    }
+  }
+
+  Future<void> _onCreate(Database db, int version) async {
+    await db.execute('''
+      CREATE TABLE company_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_name TEXT NOT NULL,
+        header_text TEXT NOT NULL,
+        header_alignment TEXT NOT NULL,
+        header_font_family TEXT NOT NULL,
+        header_font_size REAL NOT NULL,
+        header_bold INTEGER NOT NULL,
+        body_font_family TEXT NOT NULL,
+        body_font_size REAL NOT NULL,
+        body_bold INTEGER NOT NULL,
+        divider_style TEXT NOT NULL,
+        pdf_page_size TEXT NOT NULL,
+        weight_unit_uppercase INTEGER NOT NULL DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE field_definitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        field_key TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL,
+        value_type TEXT NOT NULL,
+        is_system INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE ticket_layout (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        field_key TEXT,
+        sort_order INTEGER NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (field_key) REFERENCES field_definitions (field_key)
+          ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE ticket_values (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id INTEGER NOT NULL,
+        field_key TEXT NOT NULL,
+        value TEXT,
+        FOREIGN KEY (ticket_id) REFERENCES tickets (id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute(
+        'CREATE INDEX idx_ticket_values_ticket_id ON ticket_values (ticket_id)');
+    await db.execute(
+        'CREATE INDEX idx_ticket_values_field_key ON ticket_values (field_key)');
+
+    await _seedInitialData(db);
+  }
+
+  Future<void> _seedInitialData(Database db) async {
+    await db.insert('company_profiles', CompanyProfile.defaults().toMap());
+
+    final batch = db.batch();
+    for (final field in FieldDefinition.seedDefaults) {
+      batch.insert('field_definitions', field.toMap());
+    }
+    await batch.commit(noResult: true);
+
+    final layoutBatch = db.batch();
+    for (final item in TicketLayoutItem.seedDefaultLayout) {
+      layoutBatch.insert('ticket_layout', item.toMap());
+    }
+    await layoutBatch.commit(noResult: true);
+  }
+
+  // ===========================================================
+  // ŞİRKET PROFİLLERİ (COMPANY PROFILES)
+  // ===========================================================
+
+  Future<List<CompanyProfile>> getAllCompanyProfiles() async {
+    final db = await database;
+    final rows = await db.query('company_profiles', orderBy: 'profile_name ASC');
+    return rows.map(CompanyProfile.fromMap).toList();
+  }
+
+  /// O an aktif olan (fişte/PDF'te kullanılan) profili döner. Hiçbir
+  /// profil aktif değilse (beklenmedik durum) ilk profili aktif yapıp onu
+  /// döner; hiç profil yoksa varsayılanı oluşturur.
+  Future<CompanyProfile> getActiveCompanyProfile() async {
+    final db = await database;
+    final activeRows = await db.query('company_profiles', where: 'is_active = 1', limit: 1);
+    if (activeRows.isNotEmpty) {
+      return CompanyProfile.fromMap(activeRows.first);
+    }
+
+    final anyRows = await db.query('company_profiles', limit: 1);
+    if (anyRows.isNotEmpty) {
+      final first = CompanyProfile.fromMap(anyRows.first);
+      await setActiveCompanyProfile(first.id!);
+      return first.copyWith(isActive: true);
+    }
+
+    final defaults = CompanyProfile.defaults();
+    final id = await db.insert('company_profiles', defaults.toMap());
+    return CompanyProfile(
+      id: id,
+      profileName: defaults.profileName,
+      headerText: defaults.headerText,
+      headerAlignment: defaults.headerAlignment,
+      headerFontFamily: defaults.headerFontFamily,
+      headerFontSize: defaults.headerFontSize,
+      headerBold: defaults.headerBold,
+      bodyFontFamily: defaults.bodyFontFamily,
+      bodyFontSize: defaults.bodyFontSize,
+      bodyBold: defaults.bodyBold,
+      dividerStyle: defaults.dividerStyle,
+      pdfPageSize: defaults.pdfPageSize,
+      weightUnitUppercase: defaults.weightUnitUppercase,
+      isActive: true,
+    );
+  }
+
+  Future<int> insertCompanyProfile(CompanyProfile profile) async {
+    final db = await database;
+    return db.insert('company_profiles', profile.toMap()..remove('id'));
+  }
+
+  Future<void> updateCompanyProfile(CompanyProfile profile) async {
+    if (profile.id == null) {
+      throw ArgumentError('updateCompanyProfile için profile.id gereklidir');
+    }
+    final db = await database;
+    await db.update('company_profiles', profile.toMap(),
+        where: 'id = ?', whereArgs: [profile.id]);
+  }
+
+  /// Belirtilen profili aktif yapar, diğer tüm profilleri pasifleştirir.
+  Future<void> setActiveCompanyProfile(int profileId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.update('company_profiles', {'is_active': 0});
+      await txn.update('company_profiles', {'is_active': 1},
+          where: 'id = ?', whereArgs: [profileId]);
+    });
+  }
+
+  /// Bir profili siler. Silinen profil aktifse ve başka profil varsa,
+  /// otomatik olarak listedeki ilk profil aktif hale getirilir. Sistemde
+  /// tek profil kaldıysa silme işlemi engellenir (her zaman en az bir
+  /// profil olmalı).
+  Future<bool> deleteCompanyProfile(int profileId) async {
+    final db = await database;
+    final all = await getAllCompanyProfiles();
+    if (all.length <= 1) return false; // son profil silinemez
+
+    final wasActive = all.firstWhere((p) => p.id == profileId).isActive;
+    await db.delete('company_profiles', where: 'id = ?', whereArgs: [profileId]);
+
+    if (wasActive) {
+      final remaining = await getAllCompanyProfiles();
+      if (remaining.isNotEmpty) {
+        await setActiveCompanyProfile(remaining.first.id!);
+      }
+    }
+    return true;
+  }
+
+  // ===========================================================
+  // ALAN HAVUZU (FIELD DEFINITIONS)
+  // ===========================================================
+
+  Future<List<FieldDefinition>> getAllFieldDefinitions() async {
+    final db = await database;
+    final rows = await db.query('field_definitions', orderBy: 'label ASC');
+    return rows.map(FieldDefinition.fromMap).toList();
+  }
+
+  Future<FieldDefinition> addCustomFieldDefinition({
+    required String label,
+    required String valueType,
+  }) async {
+    final db = await database;
+    final baseKey = _slugify(label);
+    var key = baseKey;
+    var suffix = 1;
+    while ((await db.query('field_definitions',
+            where: 'field_key = ?', whereArgs: [key]))
+        .isNotEmpty) {
+      suffix++;
+      key = '${baseKey}_$suffix';
+    }
+
+    final def = FieldDefinition(
+      fieldKey: key,
+      label: label.trim().toUpperCase(),
+      valueType: valueType,
+      isSystem: false,
+      createdAt: DateTime.now(),
+    );
+    final id = await db.insert('field_definitions', def.toMap());
+    return FieldDefinition(
+      id: id,
+      fieldKey: def.fieldKey,
+      label: def.label,
+      valueType: def.valueType,
+      isSystem: def.isSystem,
+      createdAt: def.createdAt,
+    );
+  }
+
+  Future<void> deleteCustomFieldDefinition(String fieldKey) async {
+    final db = await database;
+    final rows = await db.query('field_definitions',
+        where: 'field_key = ? AND is_system = 0', whereArgs: [fieldKey]);
+    if (rows.isEmpty) return;
+    await db.delete('field_definitions',
+        where: 'field_key = ?', whereArgs: [fieldKey]);
+    await db.delete('ticket_layout', where: 'field_key = ?', whereArgs: [fieldKey]);
+  }
+
+  String _slugify(String input) {
+    var s = input.trim().toLowerCase();
+    const trMap = {
+      'ç': 'c', 'ğ': 'g', 'ı': 'i', 'ö': 'o', 'ş': 's', 'ü': 'u', 'İ': 'i',
+    };
+    trMap.forEach((tr, en) => s = s.replaceAll(tr, en));
+    s = s.replaceAll(RegExp(r'[^a-z0-9]+'), '_');
+    s = s.replaceAll(RegExp(r'^_+|_+$'), '');
+    return s.isEmpty ? 'ozel_alan' : s;
+  }
+
+  // ===========================================================
+  // FİŞ DÜZENİ (TICKET LAYOUT)
+  // ===========================================================
+
+  Future<List<TicketLayoutItem>> getFullLayout() async {
+    final db = await database;
+    final rows = await db.query('ticket_layout', orderBy: 'sort_order ASC');
+    return rows.map(TicketLayoutItem.fromMap).toList();
+  }
+
+  Future<List<TicketLayoutItem>> getActiveLayout() async {
+    final db = await database;
+    final rows = await db.query(
+      'ticket_layout',
+      where: 'is_active = 1',
+      orderBy: 'sort_order ASC',
+    );
+    return rows.map(TicketLayoutItem.fromMap).toList();
+  }
+
+  Future<void> replaceLayout(List<TicketLayoutItem> items) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('ticket_layout');
+      final batch = txn.batch();
+      for (var i = 0; i < items.length; i++) {
+        final item = items[i].copyWith(sortOrder: i);
+        batch.insert('ticket_layout', item.toMap());
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  // ===========================================================
+  // FİŞLER (TICKETS) - CRUD
+  // ===========================================================
+
+  Future<int> insertTicket(Ticket ticket) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final ticketId = await txn.insert('tickets', {
+        'created_at': ticket.createdAt.toIso8601String(),
+      });
+      final batch = txn.batch();
+      ticket.values.forEach((key, value) {
+        batch.insert('ticket_values', {
+          'ticket_id': ticketId,
+          'field_key': key,
+          'value': value,
+        });
+      });
+      await batch.commit(noResult: true);
+      return ticketId;
+    });
+  }
+
+  Future<void> updateTicket(Ticket ticket) async {
+    if (ticket.id == null) {
+      throw ArgumentError('updateTicket için ticket.id gereklidir');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('ticket_values',
+          where: 'ticket_id = ?', whereArgs: [ticket.id]);
+      final batch = txn.batch();
+      ticket.values.forEach((key, value) {
+        batch.insert('ticket_values', {
+          'ticket_id': ticket.id,
+          'field_key': key,
+          'value': value,
+        });
+      });
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<void> deleteTicket(int ticketId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('ticket_values',
+          where: 'ticket_id = ?', whereArgs: [ticketId]);
+      await txn.delete('tickets', where: 'id = ?', whereArgs: [ticketId]);
+    });
+  }
+
+  Future<Ticket?> getTicketById(int ticketId) async {
+    final db = await database;
+    final rows = await db.query('tickets', where: 'id = ?', whereArgs: [ticketId]);
+    if (rows.isEmpty) return null;
+    final values = await db.query('ticket_values',
+        where: 'ticket_id = ?', whereArgs: [ticketId]);
+    return Ticket.fromMapAndValues(rows.first, values);
+  }
+
+  Future<List<Ticket>> getAllTickets({String? searchQuery}) async {
+    final db = await database;
+
+    List<Map<String, dynamic>> ticketRows;
+    if (searchQuery != null && searchQuery.trim().isNotEmpty) {
+      final q = '%${searchQuery.trim()}%';
+      final matchingIds = await db.rawQuery('''
+        SELECT DISTINCT ticket_id FROM ticket_values
+        WHERE value LIKE ?
+      ''', [q]);
+      final ids = matchingIds.map((r) => r['ticket_id'] as int).toList();
+      if (ids.isEmpty) return [];
+      ticketRows = await db.query(
+        'tickets',
+        where: 'id IN (${ids.map((_) => '?').join(',')})',
+        whereArgs: ids,
+        orderBy: 'created_at DESC',
+      );
+    } else {
+      ticketRows = await db.query('tickets', orderBy: 'created_at DESC');
+    }
+
+    final tickets = <Ticket>[];
+    for (final row in ticketRows) {
+      final values = await db.query('ticket_values',
+          where: 'ticket_id = ?', whereArgs: [row['id']]);
+      tickets.add(Ticket.fromMapAndValues(row, values));
+    }
+    return tickets;
+  }
+
+  // ===========================================================
+  // OTOMATİK TAMAMLAMA (AUTOCOMPLETE)
+  // ===========================================================
+
+  Future<List<String>> getDistinctValuesForField(String fieldKey) async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT DISTINCT value FROM ticket_values
+      WHERE field_key = ? AND value IS NOT NULL AND TRIM(value) != ''
+      ORDER BY value ASC
+    ''', [fieldKey]);
+    return rows.map((r) => r['value'] as String).toList();
+  }
+
+  Future<void> closeDatabase() async {
+    final db = _db;
+    if (db != null) {
+      await db.close();
+      _db = null;
+    }
+  }
+}
+ 
+
+
+ *****************************************
+
+ import 'style_enums.dart';
+
+/// Bir "Şirket Profili": kullanıcı birden fazla şirket için ayrı ayrı
+/// fiş görünümü tanımlayabilir (örn. "A Şirketi", "B Şirketi"), her
+/// birinin kendi başlık metni, hizalaması ve font/stil ayarları olur.
+///
+/// [profileName] sadece uygulama içi listede görünen isimdir (örn.
+/// "A Şirketi") — fişin üzerinde BASILMAZ. Fişte gerçekten görünecek
+/// metin [headerText] alanıdır; kullanıcı buraya şirket adı, adresi,
+/// telefonu ve istediği başka her şeyi serbestçe, kendi satırlarına
+/// bölerek yazabilir (örn. "KÜÇÜKLER HAFRİYAT\nKÜÇÜKAHMETLER KÖYÜ / DÜZCE
+/// \nTEL: 0542 836 66 49").
+///
+/// Aynı anda sadece BİR profil [isActive] = true olabilir; form ve PDF
+/// üretimi her zaman aktif profili kullanır.
+class CompanyProfile {
+  final int? id;
+  final String profileName;
+  final String headerText;
+  final String headerAlignment; // HeaderAlignment.dbValue
+
+  // --- Başlık (Header) Stil Ayarları ---
+  final String headerFontFamily; // AppFontFamily.googleFontsName
+  final double headerFontSize;
+  final bool headerBold;
+
+  // --- Gövde (Body) Stil Ayarları ---
+  final String bodyFontFamily; // AppFontFamily.googleFontsName
+  final double bodyFontSize;
+  final bool bodyBold;
+
+  // --- Fiş Görsel Ayarları ---
+  final String dividerStyle; // DividerStyle.dbValue
+  final String pdfPageSize; // PdfPageSizeOption.dbValue
+  final bool weightUnitUppercase; // true: "KG", false: "kg"
+
+  final bool isActive;
+
+  const CompanyProfile({
+    this.id,
+    required this.profileName,
+    required this.headerText,
+    required this.headerAlignment,
+    required this.headerFontFamily,
+    required this.headerFontSize,
+    required this.headerBold,
+    required this.bodyFontFamily,
+    required this.bodyFontSize,
+    required this.bodyBold,
+    required this.dividerStyle,
+    required this.pdfPageSize,
+    this.weightUnitUppercase = true,
+    this.isActive = false,
+  });
+
+  /// Uygulama ilk kurulumda seed edilecek varsayılan profil (referans
+  /// görseldeki bilgilerle).
+  factory CompanyProfile.defaults() {
+    return const CompanyProfile(
+      profileName: 'Varsayılan Şirket',
+      headerText: 'KÜÇÜKLER HAFRİYAT VE TARIM ÜRN.\n'
+          'KÜÇÜKAHMETLER KÖYÜ / DÜZCE\n'
+          'TEL: 0542 836 66 49',
+      headerAlignment: 'center',
+      headerFontFamily: 'Courier Prime',
+      headerFontSize: 14,
+      headerBold: true,
+      bodyFontFamily: 'Courier Prime',
+      bodyFontSize: 11,
+      bodyBold: true,
+      dividerStyle: 'dashed',
+      pdfPageSize: 'A4',
+      weightUnitUppercase: true,
+      isActive: true,
+    );
+  }
+
+  factory CompanyProfile.fromMap(Map<String, dynamic> map) {
+    return CompanyProfile(
+      id: map['id'] as int?,
+      profileName: map['profile_name'] as String,
+      headerText: map['header_text'] as String,
+      headerAlignment: map['header_alignment'] as String,
+      headerFontFamily: map['header_font_family'] as String,
+      headerFontSize: (map['header_font_size'] as num).toDouble(),
+      headerBold: (map['header_bold'] as int) == 1,
+      bodyFontFamily: map['body_font_family'] as String,
+      bodyFontSize: (map['body_font_size'] as num).toDouble(),
+      bodyBold: (map['body_bold'] as int) == 1,
+      dividerStyle: map['divider_style'] as String,
+      pdfPageSize: map['pdf_page_size'] as String,
+      weightUnitUppercase: (map['weight_unit_uppercase'] as int? ?? 1) == 1,
+      isActive: (map['is_active'] as int) == 1,
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      if (id != null) 'id': id,
+      'profile_name': profileName,
+      'header_text': headerText,
+      'header_alignment': headerAlignment,
+      'header_font_family': headerFontFamily,
+      'header_font_size': headerFontSize,
+      'header_bold': headerBold ? 1 : 0,
+      'body_font_family': bodyFontFamily,
+      'body_font_size': bodyFontSize,
+      'body_bold': bodyBold ? 1 : 0,
+      'divider_style': dividerStyle,
+      'pdf_page_size': pdfPageSize,
+      'weight_unit_uppercase': weightUnitUppercase ? 1 : 0,
+      'is_active': isActive ? 1 : 0,
+    };
+  }
+
+  CompanyProfile copyWith({
+    String? profileName,
+    String? headerText,
+    String? headerAlignment,
+    String? headerFontFamily,
+    double? headerFontSize,
+    bool? headerBold,
+    String? bodyFontFamily,
+    double? bodyFontSize,
+    bool? bodyBold,
+    String? dividerStyle,
+    String? pdfPageSize,
+    bool? weightUnitUppercase,
+    bool? isActive,
+  }) {
+    return CompanyProfile(
+      id: id,
+      profileName: profileName ?? this.profileName,
+      headerText: headerText ?? this.headerText,
+      headerAlignment: headerAlignment ?? this.headerAlignment,
+      headerFontFamily: headerFontFamily ?? this.headerFontFamily,
+      headerFontSize: headerFontSize ?? this.headerFontSize,
+      headerBold: headerBold ?? this.headerBold,
+      bodyFontFamily: bodyFontFamily ?? this.bodyFontFamily,
+      bodyFontSize: bodyFontSize ?? this.bodyFontSize,
+      bodyBold: bodyBold ?? this.bodyBold,
+      dividerStyle: dividerStyle ?? this.dividerStyle,
+      pdfPageSize: pdfPageSize ?? this.pdfPageSize,
+      weightUnitUppercase: weightUnitUppercase ?? this.weightUnitUppercase,
+      isActive: isActive ?? this.isActive,
+    );
+  }
+}
+
+
+
+*****************************
+
+import 'style_enums.dart';
+
+/// "Alan Havuzu": Kantar fişinde görünebilecek her olası bilgi satırı
+/// burada tanımlıdır (örn. Plaka No, Şoför, Çıkış Tarih-Saat...).
+///
+/// Sistem tarafından önceden tanımlanmış (isSystem = true) alanlar
+/// silinemez ama pasif hale getirilebilir. Kullanıcının sonradan
+/// eklediği özel alanlar (örn. "Dorse No") isSystem = false olur ve
+/// tamamen silinebilir.
+///
+/// Bir alanın "aktif fişte görünüp görünmediği" bilgisi burada DEĞİL,
+/// [TicketLayoutItem] tablosunda tutulur — çünkü aynı alan havuzu
+/// farklı fiş şablonlarında farklı sırada/durumda kullanılabilir.
+class FieldDefinition {
+  final int? id;
+  final String fieldKey; // benzersiz, örn: "plate_number", "exit_datetime"
+  final String label; // ekranda görünen ad, örn: "PLAKA NO"
+  final String valueType; // FieldValueType.dbValue
+  final bool isSystem; // true: önceden tanımlı, false: kullanıcı eklemiş
+  final DateTime createdAt;
+
+  const FieldDefinition({
+    this.id,
+    required this.fieldKey,
+    required this.label,
+    required this.valueType,
+    required this.isSystem,
+    required this.createdAt,
+  });
+
+  FieldValueType get type => FieldValueType.fromDb(valueType);
+
+  factory FieldDefinition.fromMap(Map<String, dynamic> map) {
+    return FieldDefinition(
+      id: map['id'] as int?,
+      fieldKey: map['field_key'] as String,
+      label: map['label'] as String,
+      valueType: map['value_type'] as String,
+      isSystem: (map['is_system'] as int) == 1,
+      createdAt: DateTime.parse(map['created_at'] as String),
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      if (id != null) 'id': id,
+      'field_key': fieldKey,
+      'label': label,
+      'value_type': valueType,
+      'is_system': isSystem ? 1 : 0,
+      'created_at': createdAt.toIso8601String(),
+    };
+  }
+
+  /// Sistemde hazır gelen varsayılan alan listesi (uygulama ilk kurulumda
+  /// bu listeyi veritabanına seed eder). Kullanıcı istediği kadarını
+  /// "Fiş Düzeni" ekranından aktif hale getirip sıralayabilir.
+  static List<FieldDefinition> get seedDefaults {
+    final now = DateTime.now();
+    final defs = <(String, String, FieldValueType)>[
+      ('entry_datetime', 'GİRİŞ TARİH-SAAT', FieldValueType.datetime),
+      ('exit_datetime', 'ÇIKIŞ TARİH-SAAT', FieldValueType.datetime),
+      ('plate_number', 'PLAKA NO', FieldValueType.text),
+      ('driver_name', 'ŞOFÖR', FieldValueType.text),
+      ('customer_company', 'FİRMA ADI', FieldValueType.text),
+      ('goods_type', 'MALIN CİNSİ', FieldValueType.text),
+      ('origin_location', 'GELDİĞİ YER', FieldValueType.text),
+      ('destination_location', 'GİTTİĞİ YER', FieldValueType.text),
+      ('explanation', 'AÇIKLAMA', FieldValueType.text),
+      ('operator_name', 'OPERATÖR', FieldValueType.text),
+      ('first_weight', '1. TARTIM', FieldValueType.weight),
+      ('second_weight', '2. TARTIM', FieldValueType.weight),
+      ('net_weight', 'NET', FieldValueType.weight),
+    ];
+    return defs
+        .map((d) => FieldDefinition(
+              fieldKey: d.$1,
+              label: d.$2,
+              valueType: d.$3.dbValue,
+              isSystem: true,
+              createdAt: now,
+            ))
+        .toList();
+  }
+}
+
+
+
+****************************
+
+/// Şirket başlık metninin (fiş üstündeki serbest metin bloğu) hizalanma
+/// şekli.
+enum HeaderAlignment {
+  left('left', 'Sola Yaslı'),
+  center('center', 'Ortalı'),
+  right('right', 'Sağa Yaslı');
+
+  final String dbValue;
+  final String label;
+  const HeaderAlignment(this.dbValue, this.label);
+
+  static HeaderAlignment fromDb(String value) {
+    return HeaderAlignment.values.firstWhere(
+      (e) => e.dbValue == value,
+      orElse: () => HeaderAlignment.center,
+    );
+  }
+}
+
+/// Fiş üzerindeki ayırıcı çizginin görsel stilini belirler.
+enum DividerStyle {
+  dashed('dashed', 'Kesikli Çizgi (- - - -)'),
+  solid('solid', 'Düz Çizgi (————)'),
+  dotted('dotted', 'Noktalı Çizgi (······)');
+
+  final String dbValue;
+  final String label;
+  const DividerStyle(this.dbValue, this.label);
+
+  static DividerStyle fromDb(String value) {
+    return DividerStyle.values.firstWhere(
+      (e) => e.dbValue == value,
+      orElse: () => DividerStyle.dashed,
+    );
+  }
+}
+
+/// PDF çıktısının kağıt boyutu.
+enum PdfPageSizeOption {
+  a4('A4', 'A4 (210 x 297 mm)'),
+  a5('A5', 'A5 (148 x 210 mm)');
+
+  final String dbValue;
+  final String label;
+  const PdfPageSizeOption(this.dbValue, this.label);
+
+  static PdfPageSizeOption fromDb(String value) {
+    return PdfPageSizeOption.values.firstWhere(
+      (e) => e.dbValue == value,
+      orElse: () => PdfPageSizeOption.a4,
+    );
+  }
+}
+
+/// Bir fiş satırındaki alanın veri tipi -> form ekranında hangi input
+/// widget'ının kullanılacağını belirler.
+enum FieldValueType {
+  text('text', 'Metin'),
+  number('number', 'Sayı'),
+  datetime('datetime', 'Tarih-Saat'),
+  date('date', 'Tarih'),
+  weight('weight', 'Ağırlık (KG)');
+
+  final String dbValue;
+  final String label;
+  const FieldValueType(this.dbValue, this.label);
+
+  static FieldValueType fromDb(String value) {
+    return FieldValueType.values.firstWhere(
+      (e) => e.dbValue == value,
+      orElse: () => FieldValueType.text,
+    );
+  }
+}
+
+/// Uygulamada kullanılabilecek, Türkçe karakter destekli güvenli font
+/// aileleri. `google_fonts` paketi üzerinden TTF olarak hem uygulama
+/// içinde hem PDF'te tutarlı şekilde render edilirler.
+enum AppFontFamily {
+  courierPrime('Courier Prime', 'Daktilo / Kantar Fişi Stili'),
+  robotoMono('Roboto Mono', 'Sabit Genişlikli Modern'),
+  roboto('Roboto', 'Modern Sans-Serif'),
+  tinos('Tinos', 'Times New Roman Benzeri (Serif)'),
+  notoSerif('Noto Serif', 'Klasik Serif');
+
+  final String googleFontsName;
+  final String label;
+  const AppFontFamily(this.googleFontsName, this.label);
+
+  static AppFontFamily fromDb(String value) {
+    return AppFontFamily.values.firstWhere(
+      (e) => e.googleFontsName == value,
+      orElse: () => AppFontFamily.courierPrime,
+    );
+  }
+}
+
+
+
+
+**********************************
+
+
+/// Aktif fiş şablonundaki TEK BİR SATIRI temsil eder.
+///
+/// [fieldKey] null ise bu satır bir "boş satır" (spacer) demektir;
+/// görselde alan grupları arasındaki boşlukları oluşturmak için kullanılır
+/// (kullanıcı ayarlar ekranındaki combobox'ı boş bırakırsa bu satır
+/// otomatik spacer olarak eklenir).
+///
+/// [sortOrder] küçükten büyüğe fişteki basılma sırasını belirler.
+/// [isActive] false olan satırlar tanımlı kalır ama fişte basılmaz —
+/// böylece kullanıcı bir alanı geçici olarak kapatıp sonra tekrar
+/// açabilir, sırasını kaybetmez.
+class TicketLayoutItem {
+  final int? id;
+  final String? fieldKey; // null => boş satır (spacer)
+  final int sortOrder;
+  final bool isActive;
+
+  const TicketLayoutItem({
+    this.id,
+    required this.fieldKey,
+    required this.sortOrder,
+    this.isActive = true,
+  });
+
+  bool get isSpacer => fieldKey == null;
+
+  factory TicketLayoutItem.fromMap(Map<String, dynamic> map) {
+    return TicketLayoutItem(
+      id: map['id'] as int?,
+      fieldKey: map['field_key'] as String?,
+      sortOrder: map['sort_order'] as int,
+      isActive: (map['is_active'] as int) == 1,
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      if (id != null) 'id': id,
+      'field_key': fieldKey,
+      'sort_order': sortOrder,
+      'is_active': isActive ? 1 : 0,
+    };
+  }
+
+  TicketLayoutItem copyWith({
+    String? fieldKey,
+    bool clearFieldKey = false,
+    int? sortOrder,
+    bool? isActive,
+  }) {
+    return TicketLayoutItem(
+      id: id,
+      fieldKey: clearFieldKey ? null : (fieldKey ?? this.fieldKey),
+      sortOrder: sortOrder ?? this.sortOrder,
+      isActive: isActive ?? this.isActive,
+    );
+  }
+
+  /// Referans görseldeki fişe karşılık gelen varsayılan satır sırası.
+  /// Uygulama ilk kurulumda bu düzeni seed eder.
+  static List<TicketLayoutItem> get seedDefaultLayout {
+    const order = <String?>[
+      'entry_datetime',
+      null, // boşluk
+      'plate_number',
+      'driver_name',
+      null, // boşluk
+      'customer_company',
+      'goods_type',
+      'origin_location',
+      'destination_location',
+      'explanation',
+      'operator_name',
+      null, // boşluk
+      'first_weight',
+    ];
+    return List.generate(
+      order.length,
+      (i) => TicketLayoutItem(fieldKey: order[i], sortOrder: i),
+    );
+  }
+}
+
+
+
+
+****************************************
+
+
+
+/// Tek bir kantar fişi kaydı.
+///
+/// Fiş alanları (plaka, şoför, tartım vb.) şirketten şirkete değişebildiği
+/// için sabit sütunlar yerine [values] üzerinde `field_key -> değer`
+/// eşlemesi (EAV - Entity/Attribute/Value) olarak tutulur. Hangi
+/// field_key'lerin var olduğu [FieldDefinition] tablosundan, hangilerinin
+/// bu fişte gerçekten kullanılacağı ise o anki [TicketLayoutItem]
+/// şablonundan gelir.
+///
+/// [createdAt] listeleme/sıralama ve arama için tutulan sistem
+/// zaman damgasıdır; kullanıcının girdiği "Giriş Tarih-Saat" ayrı bir
+/// dinamik alan (values['entry_datetime']) olarak saklanır ve
+/// değiştirilebilir, createdAt değişmez.
+class Ticket {
+  final int? id;
+  final DateTime createdAt;
+
+  /// field_key -> ham metin değeri (sayısal/tarih alanlar da string
+  /// olarak saklanır, gösterim/parse işlemleri ilgili widget'ta yapılır)
+  final Map<String, String> values;
+
+  const Ticket({
+    this.id,
+    required this.createdAt,
+    required this.values,
+  });
+
+  String? valueOf(String fieldKey) => values[fieldKey];
+
+  Ticket copyWith({Map<String, String>? values}) {
+    return Ticket(
+      id: id,
+      createdAt: createdAt,
+      values: values ?? this.values,
+    );
+  }
+
+  /// `tickets` tablosu satırından Ticket oluşturur; [valueRows] ise
+  /// `ticket_values` tablosundan bu ticket_id'ye ait satırlardır.
+  factory Ticket.fromMapAndValues(
+    Map<String, dynamic> map,
+    List<Map<String, dynamic>> valueRows,
+  ) {
+    final values = <String, String>{
+      for (final row in valueRows)
+        row['field_key'] as String: row['value'] as String? ?? '',
+    };
+    return Ticket(
+      id: map['id'] as int?,
+      createdAt: DateTime.parse(map['created_at'] as String),
+      values: values,
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      if (id != null) 'id': id,
+      'created_at': createdAt.toIso8601String(),
+    };
+  }
+
+  /// Basit arama/liste önizlemesi için "en açıklayıcı" değerleri birleştirir.
+  /// (örn. firma adı + plaka) — history ekranında satır başlığı olarak
+  /// kullanılabilir.
+  String previewLabel() {
+    final plate = values['plate_number'];
+    final company = values['customer_company'];
+    final parts = [plate, company].where((e) => e != null && e.isNotEmpty);
+    return parts.isEmpty ? 'Fiş #$id' : parts.join(' — ');
+  }
+}
+
+
+
+
+*****************************
+
+import 'package:flutter/material.dart';
+import '../database/database_helper.dart';
+import '../models/company_profile_model.dart';
+import '../models/field_definition_model.dart';
+import '../models/ticket_layout_item_model.dart';
+
+/// Uygulama genelinde tekrar tekrar veritabanından okumamak için aktif
+/// şirket profilini, tüm profil listesini, alan havuzunu ve aktif fiş
+/// düzenini önbellekte tutan provider. Ayarlar ekranı bunları
+/// değiştirdiğinde [reload] çağrılarak tüm ekranlar güncel veriyle
+/// yeniden çizilir.
+class AppDataProvider extends ChangeNotifier {
+  final _db = DatabaseHelper.instance;
+
+  CompanyProfile? activeCompany;
+  List<CompanyProfile> allCompanyProfiles = [];
+  List<FieldDefinition> fieldDefinitions = [];
+  List<TicketLayoutItem> activeLayout = [];
+
+  bool isLoading = true;
+  String? error;
+
+  AppDataProvider() {
+    reload();
+  }
+
+  Map<String, FieldDefinition> get fieldByKey => {
+        for (final f in fieldDefinitions) f.fieldKey: f,
+      };
+
+  Future<void> reload() async {
+    isLoading = true;
+    error = null;
+    notifyListeners();
+    try {
+      final active = await _db.getActiveCompanyProfile();
+      final allProfiles = await _db.getAllCompanyProfiles();
+      final defs = await _db.getAllFieldDefinitions();
+      final layout = await _db.getActiveLayout();
+      activeCompany = active;
+      allCompanyProfiles = allProfiles;
+      fieldDefinitions = defs;
+      activeLayout = layout;
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      isLoading = false;
+      notifyListeners();
+    }
+  }
+}
+
+
+
+
+**********************************
+
+
+import 'package:flutter/material.dart';
+import 'package:printing/printing.dart';
+
+import '../models/company_profile_model.dart';
+import '../models/field_definition_model.dart';
+import '../models/ticket_layout_item_model.dart';
+import '../models/ticket_model.dart';
+import '../services/pdf_service.dart';
+
+/// Kaydedilen fişin PDF önizlemesini gösterir.
+///
+/// `printing` paketinin `PdfPreview` widget'ı kullanılıyor çünkü:
+/// - Sayfa üzerinde parmakla sıkıştırıp/açarak (pinch) yakınlaştırma
+///   ve ekranın üstünde +/- yakınlaştırma butonları HAZIR gelir.
+/// - Yazdır ve Paylaş butonları da otomatik ekleniyor, ayrıca kod
+///   yazmaya gerek yok.
+class PdfPreviewScreen extends StatelessWidget {
+  final Ticket ticket;
+  final CompanyProfile profile;
+  final List<TicketLayoutItem> layout;
+  final List<FieldDefinition> fieldDefinitions;
+
+  const PdfPreviewScreen({
+    super.key,
+    required this.ticket,
+    required this.profile,
+    required this.layout,
+    required this.fieldDefinitions,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final fileName = PdfService.suggestedFileName(ticket, fieldDefinitions);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Fiş Önizleme'),
+      ),
+      body: PdfPreview(
+        // Sayfa formatı zaten ayarlarda (A4/A5) belirlendiği için
+        // kullanıcının PdfPreview üzerinden tekrar değiştirmesine
+        // gerek yok — sadeleştirmek için kapatıldı.
+        canChangePageFormat: false,
+        canDebug: false,
+        allowSharing: true,
+        allowPrinting: true,
+        pdfFileName: fileName,
+        // Varsayılan zoom seviyesi: sayfa genişliği ekrana sığacak
+        // şekilde başlasın, kullanıcı pinch/zoom butonlarıyla detaya insin.
+        initialPageFormat: null,
+        build: (format) => PdfService.generateTicketPdf(
+          ticket: ticket,
+          profile: profile,
+          layout: layout,
+          fieldDefinitions: fieldDefinitions,
+        ),
+        onError: (context, error) => Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text(
+              'PDF önizleme hatası:\n$error',
+              style: const TextStyle(color: Colors.red),
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+
+
+
+
+****************************************
+
+
+
+
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
+
+import '../database/database_helper.dart';
+import '../models/field_definition_model.dart';
+import '../models/style_enums.dart';
+import '../models/ticket_layout_item_model.dart';
+import '../models/ticket_model.dart';
+import '../providers/app_data_provider.dart';
+import 'pdf_preview_screen.dart';
+import 'settings/settings_home_screen.dart';
+
+/// Kantar fişi veri giriş formu.
+///
+/// Form, sabit bir alan listesi yerine [AppDataProvider.activeLayout]
+/// üzerinden AKTİF fiş düzenini okuyup satırları dinamik olarak çizer.
+/// Yani ayarlar ekranından yeni bir alan aktif edildiğinde bu ekran
+/// KOD DEĞİŞMEDEN otomatik olarak yeni satırı gösterir.
+class TicketFormScreen extends StatefulWidget {
+  const TicketFormScreen({super.key});
+
+  @override
+  State<TicketFormScreen> createState() => _TicketFormScreenState();
+}
+
+class _TicketFormScreenState extends State<TicketFormScreen> {
+  final _db = DatabaseHelper.instance;
+  final _formKey = GlobalKey<FormState>();
+
+  // Metin/sayı/ağırlık alanlarının o anki değerleri.
+  final Map<String, String> _values = {};
+  // Tarih/tarih-saat alanlarının o anki değerleri.
+  final Map<String, DateTime> _dateTimeValues = {};
+  // Autocomplete için alan başına daha önce girilmiş değerler.
+  final Map<String, List<String>> _autocompleteOptions = {};
+  // Autocomplete widget'larının kendi controller instance'larına birden
+  // fazla listener eklenmesini önlemek için.
+  final Set<TextEditingController> _listenerAttached = {};
+
+  bool _optionsLoaded = false;
+  bool _saving = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final provider = context.read<AppDataProvider>();
+    if (!provider.isLoading && !_optionsLoaded) {
+      _optionsLoaded = true;
+      _initializeDefaults(provider);
+      _loadAutocompleteOptions(provider);
+    }
+  }
+
+  void _initializeDefaults(AppDataProvider provider) {
+    for (final item in provider.activeLayout) {
+      if (item.isSpacer) continue;
+      final def = provider.fieldByKey[item.fieldKey];
+      if (def == null) continue;
+      // "Giriş Tarih-Saat" gibi alanlar formu açar açmaz "şimdi" ile
+      // doldurulsun ki kullanıcı çoğu zaman hiç dokunmasın.
+      if (def.fieldKey == 'entry_datetime' &&
+          (def.type == FieldValueType.datetime || def.type == FieldValueType.date)) {
+        _dateTimeValues[def.fieldKey] = DateTime.now();
+      }
+    }
+  }
+
+  Future<void> _loadAutocompleteOptions(AppDataProvider provider) async {
+    for (final item in provider.activeLayout) {
+      if (item.isSpacer) continue;
+      final def = provider.fieldByKey[item.fieldKey];
+      if (def == null || def.type != FieldValueType.text) continue;
+      final options = await _db.getDistinctValuesForField(def.fieldKey);
+      _autocompleteOptions[def.fieldKey] = options;
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _pickDateTime(String fieldKey, {required bool dateOnly}) async {
+    final now = DateTime.now();
+    final initial = _dateTimeValues[fieldKey] ?? now;
+    final date = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(now.year - 5),
+      lastDate: DateTime(now.year + 5),
+    );
+    if (date == null) return;
+    if (dateOnly) {
+      setState(() => _dateTimeValues[fieldKey] = date);
+      return;
+    }
+    if (!mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(initial),
+    );
+    if (time == null) return;
+    setState(() {
+      _dateTimeValues[fieldKey] =
+          DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    });
+  }
+
+  Map<String, String> _collectValues(AppDataProvider provider) {
+    final result = <String, String>{};
+    for (final item in provider.activeLayout) {
+      if (item.isSpacer) continue;
+      final def = provider.fieldByKey[item.fieldKey];
+      if (def == null) continue;
+      if (def.type == FieldValueType.datetime || def.type == FieldValueType.date) {
+        final dt = _dateTimeValues[def.fieldKey];
+        result[def.fieldKey] = dt?.toIso8601String() ?? '';
+      } else {
+        result[def.fieldKey] = _values[def.fieldKey] ?? '';
+      }
+    }
+    return result;
+  }
+
+  Future<void> _save(AppDataProvider provider) async {
+    if ((_values['plate_number'] ?? '').trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Plaka No zorunludur.')),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    try {
+      final values = _collectValues(provider);
+      final ticket = Ticket(createdAt: DateTime.now(), values: values);
+      final id = await _db.insertTicket(ticket);
+      final saved = Ticket(id: id, createdAt: ticket.createdAt, values: values);
+
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PdfPreviewScreen(
+            ticket: saved,
+            profile: provider.activeCompany!,
+            layout: provider.activeLayout,
+            fieldDefinitions: provider.fieldDefinitions,
+          ),
+        ),
+      );
+      // Önizlemeden dönünce yeni fiş girmeye hazır olsun diye formu temizle.
+      // Geri dönüş (pop) geçiş animasyonu tam bitmeden setState tetiklenirse
+      // Navigator/Hero mekanizmasında geçici çakışmalara yol açabildiği için
+      // bir sonraki çizim çerçevesine erteleniyor.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _resetForm(provider);
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Kaydedilirken hata oluştu: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _resetForm(AppDataProvider provider) {
+    setState(() {
+      _values.clear();
+      _dateTimeValues.clear();
+      _listenerAttached.clear();
+      _initializeDefaults(provider);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.watch<AppDataProvider>();
+
+    if (provider.isLoading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (provider.error != null || provider.activeCompany == null) {
+      return Scaffold(
+        body: Center(child: Text('Veri yüklenemedi: ${provider.error}')),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Yeni Kantar Fişi'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.settings_outlined),
+            tooltip: 'Ayarlar',
+            onPressed: () async {
+              await Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const SettingsHomeScreen()),
+              );
+              // Ayarlardan dönünce (font/düzen değişmiş olabilir) formu
+              // güncel düzenle yeniden kur.
+              if (mounted) _resetForm(provider);
+            },
+          ),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Formu Temizle',
+            onPressed: () => _resetForm(provider),
+          ),
+        ],
+      ),
+      body: Form(
+        key: _formKey,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            for (final item in provider.activeLayout)
+              _buildRow(context, provider, item),
+            const SizedBox(height: 90), // FAB'la üst üste binmesin
+          ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        heroTag: null, // Bu FAB'ın Hero geçiş animasyonuna hiç girmemesi için kapatıldı
+        onPressed: _saving ? null : () => _save(provider),
+        icon: _saving
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+              )
+            : const Icon(Icons.picture_as_pdf_outlined),
+        label: Text(_saving ? 'Kaydediliyor...' : 'Kaydet ve Fiş Oluştur'),
+      ),
+    );
+  }
+
+  Widget _buildRow(BuildContext context, AppDataProvider provider, TicketLayoutItem item) {
+    if (item.isSpacer) {
+      return const SizedBox(height: 22);
+    }
+    final def = provider.fieldByKey[item.fieldKey];
+    if (def == null) return const SizedBox.shrink();
+
+    switch (def.type) {
+      case FieldValueType.datetime:
+        return _buildDateTimeTile(def, dateOnly: false);
+      case FieldValueType.date:
+        return _buildDateTimeTile(def, dateOnly: true);
+      case FieldValueType.weight:
+        return _buildNumericField(def, isWeight: true);
+      case FieldValueType.number:
+        return _buildNumericField(def, isWeight: false);
+      case FieldValueType.text:
+        return _buildTextField(def);
+    }
+  }
+
+  Widget _buildDateTimeTile(FieldDefinition def, {required bool dateOnly}) {
+    final value = _dateTimeValues[def.fieldKey];
+    final formatted = value == null
+        ? 'Seçilmedi'
+        : DateFormat(dateOnly ? 'dd/MM/yyyy' : 'dd/MM/yyyy HH:mm').format(value);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: InkWell(
+        onTap: () => _pickDateTime(def.fieldKey, dateOnly: dateOnly),
+        borderRadius: BorderRadius.circular(4),
+        child: InputDecorator(
+          decoration: InputDecoration(
+            labelText: def.label,
+            border: const OutlineInputBorder(),
+            suffixIcon: const Icon(Icons.calendar_today_outlined),
+          ),
+          child: Text(formatted),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNumericField(FieldDefinition def, {required bool isWeight}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: TextFormField(
+        initialValue: _values[def.fieldKey],
+        decoration: InputDecoration(
+          labelText: def.label,
+          border: const OutlineInputBorder(),
+          suffixText: isWeight ? 'KG' : null,
+        ),
+        keyboardType: TextInputType.number,
+        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+        onChanged: (v) => _values[def.fieldKey] = v,
+      ),
+    );
+  }
+
+  Widget _buildTextField(FieldDefinition def) {
+    final isPlate = def.fieldKey == 'plate_number';
+    final options = _autocompleteOptions[def.fieldKey] ?? const [];
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: _AutocompleteField(
+        label: def.label,
+        initialValue: _values[def.fieldKey] ?? '',
+        options: options,
+        uppercaseInput: isPlate,
+        onChanged: (v) => _values[def.fieldKey] = v,
+      ),
+    );
+  }
+}
+
+/// Önceden girilmiş değerlerle otomatik tamamlama öneren metin alanı.
+/// Plaka No alanı için otomatik büyük harf dönüşümü de burada uygulanır.
+class _AutocompleteField extends StatelessWidget {
+  final String label;
+  final String initialValue;
+  final List<String> options;
+  final bool uppercaseInput;
+  final ValueChanged<String> onChanged;
+
+  const _AutocompleteField({
+    required this.label,
+    required this.initialValue,
+    required this.options,
+    required this.onChanged,
+    this.uppercaseInput = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Autocomplete<String>(
+      initialValue: TextEditingValue(text: initialValue),
+      optionsBuilder: (TextEditingValue textEditingValue) {
+        if (textEditingValue.text.trim().isEmpty) return const Iterable.empty();
+        final query = textEditingValue.text.toLowerCase();
+        return options.where((o) => o.toLowerCase().contains(query));
+      },
+      onSelected: onChanged,
+      fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) {
+        return TextFormField(
+          controller: controller,
+          focusNode: focusNode,
+          decoration: InputDecoration(
+            labelText: label,
+            border: const OutlineInputBorder(),
+          ),
+          textCapitalization:
+              uppercaseInput ? TextCapitalization.characters : TextCapitalization.words,
+          inputFormatters: uppercaseInput
+              ? [UpperCaseTextFormatter()]
+              : null,
+          onChanged: onChanged,
+        );
+      },
+    );
+  }
+}
+
+/// Plaka No gibi alanlarda kullanıcı ne yazarsa yazsın otomatik büyük
+/// harfe çevirir (Türk plakaları sadece Latin harf/rakam içerdiği için
+/// basit `toUpperCase()` burada güvenlidir, Türkçe özel karakter sorunu
+/// oluşmaz).
+class UpperCaseTextFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    return TextEditingValue(
+      text: newValue.text.toUpperCase(),
+      selection: newValue.selection,
+    );
+  }
+}
+
+
+
+
+
+***********************************
+
+
+import 'package:flutter/material.dart';
+
+import '../../database/database_helper.dart';
+import '../../models/company_profile_model.dart';
+import '../../models/style_enums.dart';
+
+/// Tek bir şirket profilinin oluşturulduğu/düzenlendiği ekran.
+///
+/// [existing] null ise YENİ profil oluşturulur; dolu ise o profil
+/// düzenlenip güncellenir. Başlık artık tek bir serbest metin kutusu
+/// ([headerText]) — kullanıcı şirket adını, adresini, telefonunu vb.
+/// istediği satır sayısında yazabilir; "Ortalı" veya "Sağa Yaslı"
+/// hizalamayı da burada seçer.
+class CompanyProfileEditScreen extends StatefulWidget {
+  final CompanyProfile? existing;
+  const CompanyProfileEditScreen({super.key, this.existing});
+
+  @override
+  State<CompanyProfileEditScreen> createState() => _CompanyProfileEditScreenState();
+}
+
+class _CompanyProfileEditScreenState extends State<CompanyProfileEditScreen> {
+  final _db = DatabaseHelper.instance;
+
+  late final TextEditingController _profileNameCtrl;
+  late final TextEditingController _headerTextCtrl;
+
+  late HeaderAlignment _alignment;
+  late AppFontFamily _headerFont;
+  late double _headerFontSize;
+  late bool _headerBold;
+  late AppFontFamily _bodyFont;
+  late double _bodyFontSize;
+  late bool _bodyBold;
+  late DividerStyle _dividerStyle;
+  late PdfPageSizeOption _pageSize;
+  late bool _weightUnitUppercase;
+
+  bool _saving = false;
+
+  bool get _isNew => widget.existing == null;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.existing;
+    _profileNameCtrl = TextEditingController(text: e?.profileName ?? '');
+    _headerTextCtrl = TextEditingController(
+      text: e?.headerText ??
+          'ŞİRKET ADI\nADRES\nTEL: 0000 000 00 00',
+    );
+    _alignment = HeaderAlignment.fromDb(e?.headerAlignment ?? 'center');
+    _headerFont = AppFontFamily.fromDb(e?.headerFontFamily ?? AppFontFamily.courierPrime.googleFontsName);
+    _headerFontSize = e?.headerFontSize ?? 14;
+    _headerBold = e?.headerBold ?? true;
+    _bodyFont = AppFontFamily.fromDb(e?.bodyFontFamily ?? AppFontFamily.courierPrime.googleFontsName);
+    _bodyFontSize = e?.bodyFontSize ?? 11;
+    _bodyBold = e?.bodyBold ?? true;
+    _dividerStyle = DividerStyle.fromDb(e?.dividerStyle ?? 'dashed');
+    _pageSize = PdfPageSizeOption.fromDb(e?.pdfPageSize ?? 'A4');
+    _weightUnitUppercase = e?.weightUnitUppercase ?? true;
+  }
+
+  @override
+  void dispose() {
+    _profileNameCtrl.dispose();
+    _headerTextCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final name = _profileNameCtrl.text.trim();
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Şirket adı (liste için) zorunludur.')),
+      );
+      return;
+    }
+    if (_headerTextCtrl.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Başlık metni boş olamaz.')),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    try {
+      final profile = CompanyProfile(
+        id: widget.existing?.id,
+        profileName: name,
+        headerText: _headerTextCtrl.text.trim(),
+        headerAlignment: _alignment.dbValue,
+        headerFontFamily: _headerFont.googleFontsName,
+        headerFontSize: _headerFontSize,
+        headerBold: _headerBold,
+        bodyFontFamily: _bodyFont.googleFontsName,
+        bodyFontSize: _bodyFontSize,
+        bodyBold: _bodyBold,
+        dividerStyle: _dividerStyle.dbValue,
+        pdfPageSize: _pageSize.dbValue,
+        weightUnitUppercase: _weightUnitUppercase,
+        isActive: widget.existing?.isActive ?? false,
+      );
+
+      if (_isNew) {
+        final newId = await _db.insertCompanyProfile(profile);
+        // İlk profilse (uygulamada başka şirket yoksa) otomatik aktif yap.
+        final all = await _db.getAllCompanyProfiles();
+        if (all.length == 1) {
+          await _db.setActiveCompanyProfile(newId);
+        }
+      } else {
+        await _db.updateCompanyProfile(profile);
+      }
+
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Kaydedilirken hata oluştu: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_isNew ? 'Yeni Şirket Ekle' : 'Şirketi Düzenle'),
+        actions: [
+          IconButton(
+            icon: _saving
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.save_outlined),
+            tooltip: 'Kaydet',
+            onPressed: _saving ? null : _save,
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          _SectionHeader('Profil Adı'),
+          TextField(
+            controller: _profileNameCtrl,
+            decoration: const InputDecoration(
+              labelText: 'Örn: A Şirketi',
+              helperText: 'Sadece uygulama içi listede görünür, fişin üzerine basılmaz.',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          _SectionHeader('Fiş Başlık Metni'),
+          TextField(
+            controller: _headerTextCtrl,
+            maxLines: 5,
+            minLines: 3,
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(
+              helperText: 'Her satırı Enter ile ayır (şirket adı, adres, telefon, vb.)',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SegmentedButton<HeaderAlignment>(
+            segments: HeaderAlignment.values
+                .map((a) => ButtonSegment(value: a, label: Text(a.label)))
+                .toList(),
+            selected: {_alignment},
+            onSelectionChanged: (s) => setState(() => _alignment = s.first),
+          ),
+          const SizedBox(height: 24),
+
+          _SectionHeader('Başlık Yazı Stili'),
+          _FontDropdown(value: _headerFont, onChanged: (v) => setState(() => _headerFont = v)),
+          _FontSizeSlider(
+            label: 'Başlık Boyutu',
+            value: _headerFontSize,
+            onChanged: (v) => setState(() => _headerFontSize = v),
+          ),
+          SwitchListTile(
+            title: const Text('Kalın (Bold)'),
+            value: _headerBold,
+            onChanged: (v) => setState(() => _headerBold = v),
+            contentPadding: EdgeInsets.zero,
+          ),
+          const SizedBox(height: 16),
+
+          _SectionHeader('Gövde Yazı Stili (Plaka, Şoför vb. Tüm Satırlar)'),
+          _FontDropdown(value: _bodyFont, onChanged: (v) => setState(() => _bodyFont = v)),
+          _FontSizeSlider(
+            label: 'Gövde Boyutu',
+            value: _bodyFontSize,
+            onChanged: (v) => setState(() => _bodyFontSize = v),
+          ),
+          SwitchListTile(
+            title: const Text('Kalın (Bold)'),
+            value: _bodyBold,
+            onChanged: (v) => setState(() => _bodyBold = v),
+            contentPadding: EdgeInsets.zero,
+          ),
+          const SizedBox(height: 24),
+
+          _SectionHeader('Fiş Görünümü'),
+          DropdownButtonFormField<DividerStyle>(
+            initialValue: _dividerStyle,
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: 'Ayırıcı Çizgi Stili', border: OutlineInputBorder()),
+            items: DividerStyle.values
+                .map((d) => DropdownMenuItem(value: d, child: Text(d.label, overflow: TextOverflow.ellipsis)))
+                .toList(),
+            onChanged: (v) => setState(() => _dividerStyle = v ?? _dividerStyle),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<PdfPageSizeOption>(
+            initialValue: _pageSize,
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: 'PDF Sayfa Boyutu', border: OutlineInputBorder()),
+            items: PdfPageSizeOption.values
+                .map((p) => DropdownMenuItem(value: p, child: Text(p.label, overflow: TextOverflow.ellipsis)))
+                .toList(),
+            onChanged: (v) => setState(() => _pageSize = v ?? _pageSize),
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            title: const Text('Ağırlık Birimi Büyük Harf'),
+            subtitle: Text(_weightUnitUppercase ? 'Örnek: 19.070 KG' : 'Örnek: 19.070 kg'),
+            value: _weightUnitUppercase,
+            onChanged: (v) => setState(() => _weightUnitUppercase = v),
+            contentPadding: EdgeInsets.zero,
+          ),
+          const SizedBox(height: 32),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionHeader extends StatelessWidget {
+  final String text;
+  const _SectionHeader(this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10, top: 4),
+      child: Text(text, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+    );
+  }
+}
+
+class _FontDropdown extends StatelessWidget {
+  final AppFontFamily value;
+  final ValueChanged<AppFontFamily> onChanged;
+  const _FontDropdown({required this.value, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    return DropdownButtonFormField<AppFontFamily>(
+      initialValue: value,
+      isExpanded: true,
+      decoration: const InputDecoration(labelText: 'Font Ailesi', border: OutlineInputBorder()),
+      items: AppFontFamily.values
+          .map((f) => DropdownMenuItem(
+                value: f,
+                child: Text('${f.googleFontsName} — ${f.label}', overflow: TextOverflow.ellipsis),
+              ))
+          .toList(),
+      onChanged: (v) => onChanged(v ?? value),
+    );
+  }
+}
+
+class _FontSizeSlider extends StatelessWidget {
+  final String label;
+  final double value;
+  final ValueChanged<double> onChanged;
+  const _FontSizeSlider({required this.label, required this.value, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        SizedBox(width: 110, child: Text('$label: ${value.toStringAsFixed(0)}pt')),
+        Expanded(
+          child: Slider(
+            min: 8,
+            max: 22,
+            divisions: 14,
+            value: value.clamp(8, 22),
+            label: value.toStringAsFixed(0),
+            onChanged: onChanged,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+
+
+*******************************
+
+import 'package:flutter/material.dart';
+
+import '../../database/database_helper.dart';
+import '../../models/company_profile_model.dart';
+import 'company_profile_edit_screen.dart';
+
+/// Tüm şirket profillerini listeler. Kullanıcı burada:
+/// - Yeni şirket ekleyebilir (+ butonu)
+/// - Bir profile dokunarak onu AKTİF şirket yapabilir (fiş/PDF'te
+///   kullanılacak olan budur)
+/// - Kalem ikonuyla düzenleyebilir
+/// - Çöp kutusu ikonuyla silebilir (en az bir profil kalmalı)
+class CompanyProfileListScreen extends StatefulWidget {
+  const CompanyProfileListScreen({super.key});
+
+  @override
+  State<CompanyProfileListScreen> createState() => _CompanyProfileListScreenState();
+}
+
+class _CompanyProfileListScreenState extends State<CompanyProfileListScreen> {
+  final _db = DatabaseHelper.instance;
+  List<CompanyProfile> _profiles = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final profiles = await _db.getAllCompanyProfiles();
+    setState(() {
+      _profiles = profiles;
+      _loading = false;
+    });
+  }
+
+  Future<void> _setActive(CompanyProfile profile) async {
+    if (profile.isActive) return;
+    await _db.setActiveCompanyProfile(profile.id!);
+    await _load();
+  }
+
+  Future<void> _delete(CompanyProfile profile) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Şirketi Sil'),
+        content: Text('"${profile.profileName}" silinsin mi? Bu işlem geri alınamaz.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Vazgeç')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Sil'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    final deleted = await _db.deleteCompanyProfile(profile.id!);
+    if (!mounted) return;
+    if (!deleted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('En az bir şirket profili kalmalı, bu profil silinemez.')),
+      );
+      return;
+    }
+    await _load();
+  }
+
+  Future<void> _openEdit({CompanyProfile? existing}) async {
+    final changed = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => CompanyProfileEditScreen(existing: existing)),
+    );
+    if (changed == true) _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Şirketler')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Aktif şirket, fiş yazdırırken kullanılır. Bir şirkete dokunarak aktif yapabilirsin.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    itemCount: _profiles.length,
+                    itemBuilder: (context, index) {
+                      final p = _profiles[index];
+                      final firstLine = p.headerText.split('\n').first;
+                      return Card(
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        color: p.isActive
+                            ? Theme.of(context).colorScheme.primaryContainer.withOpacity(0.5)
+                            : null,
+                        child: ListTile(
+                          onTap: () => _setActive(p),
+                          leading: Icon(
+                            p.isActive ? Icons.radio_button_checked : Icons.radio_button_off,
+                            color: p.isActive ? Theme.of(context).colorScheme.primary : Colors.grey,
+                          ),
+                          title: Text(p.profileName, style: const TextStyle(fontWeight: FontWeight.bold)),
+                          subtitle: Text(firstLine, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (p.isActive)
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 4),
+                                  child: Chip(label: Text('Aktif', style: TextStyle(fontSize: 11))),
+                                ),
+                              IconButton(
+                                icon: const Icon(Icons.edit_outlined, size: 20),
+                                tooltip: 'Düzenle',
+                                onPressed: () => _openEdit(existing: p),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline, size: 20, color: Colors.red),
+                                tooltip: 'Sil',
+                                onPressed: () => _delete(p),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+      floatingActionButton: FloatingActionButton.extended(
+        heroTag: null,
+        onPressed: () => _openEdit(),
+        icon: const Icon(Icons.add),
+        label: const Text('Yeni Şirket'),
+      ),
+    );
+  }
+}
+
+
+
+
+*************import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../database/database_helper.dart';
+import '../../models/field_definition_model.dart';
+import '../../models/style_enums.dart';
+import '../../models/ticket_layout_item_model.dart';
+import '../../providers/app_data_provider.dart';
+
+/// Kantar fişinde hangi satırların, hangi sırada, aktif/pasif olarak
+/// görüneceğini yönettiğimiz ekran. Ayrıca kullanıcı burada tamamen
+/// yeni, kendi tanımladığı bir alan (örn. "DORSE NO") oluşturup fişe
+/// ekleyebilir — bu, farklı firmaların farklı bilgi ihtiyaçlarına
+/// (örn. "ÇIKIŞ TARİH-SAAT") kod değişmeden uyum sağlamayı mümkün kılar.
+class LayoutSettingsScreen extends StatefulWidget {
+  const LayoutSettingsScreen({super.key});
+
+  @override
+  State<LayoutSettingsScreen> createState() => _LayoutSettingsScreenState();
+}
+
+class _LayoutSettingsScreenState extends State<LayoutSettingsScreen> {
+  final _db = DatabaseHelper.instance;
+
+  List<TicketLayoutItem> _layout = [];
+  List<FieldDefinition> _allFields = [];
+  bool _loading = true;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final layout = await _db.getFullLayout();
+    final fields = await _db.getAllFieldDefinitions();
+    setState(() {
+      _layout = layout;
+      _allFields = fields;
+      _loading = false;
+    });
+  }
+
+  String _labelFor(String? fieldKey) {
+    if (fieldKey == null) return '(Boş Satır)';
+    final match = _allFields.where((f) => f.fieldKey == fieldKey);
+    return match.isEmpty ? fieldKey : match.first.label;
+  }
+
+  bool _isCustom(String? fieldKey) {
+    if (fieldKey == null) return false;
+    final match = _allFields.where((f) => f.fieldKey == fieldKey);
+    return match.isNotEmpty && !match.first.isSystem;
+  }
+
+  void _onReorder(int oldIndex, int newIndex) {
+    setState(() {
+      if (newIndex > oldIndex) newIndex -= 1;
+      final item = _layout.removeAt(oldIndex);
+      _layout.insert(newIndex, item);
+    });
+  }
+
+  void _toggleActive(int index, bool value) {
+    setState(() {
+      _layout[index] = _layout[index].copyWith(isActive: value);
+    });
+  }
+
+  void _removeRow(int index) {
+    setState(() => _layout.removeAt(index));
+  }
+
+  void _addSpacerRow() {
+    setState(() {
+      _layout.add(TicketLayoutItem(fieldKey: null, sortOrder: _layout.length));
+    });
+  }
+
+  Future<void> _openAddExistingFieldDialog() async {
+    final usedKeys = _layout.where((i) => !i.isSpacer).map((i) => i.fieldKey).toSet();
+    final available = _allFields.where((f) => !usedKeys.contains(f.fieldKey)).toList();
+
+    if (available.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Eklenebilecek başka hazır alan yok.')),
+      );
+      return;
+    }
+
+    final selected = await showDialog<FieldDefinition>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Var Olan Alan Ekle'),
+        children: available.map((f) {
+          return SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, f),
+            child: Row(
+              children: [
+                Icon(f.isSystem ? Icons.lock_outline : Icons.edit_outlined, size: 18),
+                const SizedBox(width: 10),
+                Expanded(child: Text('${f.label}  (${f.type.label})')),
+                if (!f.isSystem)
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
+                    tooltip: 'Bu özel alanı havuzdan tamamen sil',
+                    onPressed: () async {
+                      Navigator.pop(context);
+                      await _db.deleteCustomFieldDefinition(f.fieldKey);
+                      await _load();
+                    },
+                  ),
+              ],
+            ),
+          );
+        }).toList(),
+      ),
+    );
+
+    if (selected != null) {
+      setState(() {
+        _layout.add(TicketLayoutItem(fieldKey: selected.fieldKey, sortOrder: _layout.length));
+      });
+    }
+  }
+
+  Future<void> _openCreateCustomFieldDialog() async {
+    final labelCtrl = TextEditingController();
+    var selectedType = FieldValueType.text;
+
+    final created = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Yeni Özel Alan Oluştur'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: labelCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Alan Adı (örn. Dorse No)',
+                  border: OutlineInputBorder(),
+                ),
+                textCapitalization: TextCapitalization.characters,
+                autofocus: true,
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<FieldValueType>(
+                initialValue: selectedType,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Veri Tipi', border: OutlineInputBorder()),
+                items: FieldValueType.values
+                    .map((t) => DropdownMenuItem(
+                          value: t,
+                          child: Text(t.label, overflow: TextOverflow.ellipsis),
+                        ))
+                    .toList(),
+                onChanged: (v) => setDialogState(() => selectedType = v ?? selectedType),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Vazgeç')),
+            FilledButton(
+              onPressed: labelCtrl.text.trim().isEmpty
+                  ? null
+                  : () => Navigator.pop(context, true),
+              child: const Text('Oluştur ve Ekle'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (created == true && labelCtrl.text.trim().isNotEmpty) {
+      final newField = await _db.addCustomFieldDefinition(
+        label: labelCtrl.text.trim(),
+        valueType: selectedType.dbValue,
+      );
+      setState(() {
+        _allFields.add(newField);
+        _layout.add(TicketLayoutItem(fieldKey: newField.fieldKey, sortOrder: _layout.length));
+      });
+    }
+  }
+
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    try {
+      // Görüntülenen sıraya göre sortOrder'ları yeniden hesapla.
+      final reordered = [
+        for (var i = 0; i < _layout.length; i++) _layout[i].copyWith(sortOrder: i),
+      ];
+      await _db.replaceLayout(reordered);
+      if (mounted) {
+        await context.read<AppDataProvider>().reload();
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Fiş düzeni kaydedildi.')),
+        );
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Kaydedilirken hata oluştu: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Fiş Düzeni'),
+        actions: [
+          IconButton(
+            icon: _saving
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.save_outlined),
+            tooltip: 'Kaydet',
+            onPressed: _saving ? null : _save,
+          ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Satırları sürükleyerek sırala, anahtarla aç/kapat yap.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: ReorderableListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    itemCount: _layout.length,
+                    onReorder: _onReorder,
+                    itemBuilder: (context, index) {
+                      final item = _layout[index];
+                      final isCustom = _isCustom(item.fieldKey);
+                      return Card(
+                        key: ValueKey('layout_row_$index-${item.fieldKey}-${item.hashCode}'),
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        child: ListTile(
+                          leading: ReorderableDragStartListener(
+                            index: index,
+                            child: const Icon(Icons.drag_handle),
+                          ),
+                          title: Text(
+                            _labelFor(item.fieldKey),
+                            style: TextStyle(
+                              fontStyle: item.isSpacer ? FontStyle.italic : FontStyle.normal,
+                              color: item.isSpacer ? Colors.grey[600] : null,
+                            ),
+                          ),
+                          subtitle: isCustom ? const Text('Özel alan') : null,
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (!item.isSpacer)
+                                Switch(
+                                  value: item.isActive,
+                                  onChanged: (v) => _toggleActive(index, v),
+                                ),
+                              IconButton(
+                                icon: const Icon(Icons.close, size: 18),
+                                tooltip: 'Satırı Kaldır',
+                                onPressed: () => _removeRow(index),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _openAddExistingFieldDialog,
+                  icon: const Icon(Icons.playlist_add, size: 18),
+                  label: const Text('Hazır Alan'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _openCreateCustomFieldDialog,
+                  icon: const Icon(Icons.add_circle_outline, size: 18),
+                  label: const Text('Özel Alan'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _addSpacerRow,
+                  icon: const Icon(Icons.space_bar, size: 18),
+                  label: const Text('Boş Satır'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+*********************************
+
+
+import 'package:flutter/material.dart';
+import 'company_profile_list_screen.dart';
+import 'layout_settings_screen.dart';
+
+/// İki ayar grubuna açılan basit menü ekranı.
+class SettingsHomeScreen extends StatelessWidget {
+  const SettingsHomeScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Ayarlar')),
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.business_outlined),
+              title: const Text('Şirketler'),
+              subtitle: const Text('Şirket ekle/seç, başlık metni, fontlar, çizgi stili, sayfa boyutu'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const CompanyProfileListScreen()),
+              ),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.view_list_outlined),
+              title: const Text('Fiş Düzeni'),
+              subtitle: const Text('Satırları sırala, aç/kapat, yeni özel alan ekle'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const LayoutSettingsScreen()),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+
+
+******************************
+
+
+import 'dart:typed_data';
+import 'package:intl/intl.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
+
+import '../models/company_profile_model.dart';
+import '../models/field_definition_model.dart';
+import '../models/style_enums.dart';
+import '../models/ticket_layout_item_model.dart';
+import '../models/ticket_model.dart';
+
+/// Kantar fişi PDF'ini üreten, önizleyen ve yazdıran servis.
+///
+/// Tasarım kararları (neden böyle yazıldı):
+/// - Başlık, artık sabit 3 satır (ad/adres/tel) değil; [CompanyProfile.headerText]
+///   içindeki serbest metin `\n` karakterine göre satırlara bölünüp
+///   [CompanyProfile.headerAlignment]'a göre ortalı veya sağa yaslı basılır.
+///   Böylece kullanıcı istediği kadar satır, istediği içerikle başlık
+///   oluşturabilir.
+/// - Etiket/değer hizalaması metne boşluk ekleyerek DEĞİL, sabit genişlikli
+///   bir Row sütunu ile yapılır. Böylece kullanıcı orantısız (monospace
+///   olmayan) bir gövde fontu seçse bile ":" işaretleri yine de aynı
+///   dikey hizada kalır.
+/// - Sütun genişliği o an aktif olan alanların EN UZUN etiketine göre
+///   otomatik hesaplanır.
+/// - A5 gibi küçük kağıtlarda çok satır varsa font boyutu otomatik
+///   küçültülerek tek sayfaya sığdırılır (yaklaşık/heuristic hesap).
+class PdfService {
+  PdfService._();
+
+  static final Map<String, pw.Font> _fontCache = {};
+
+  static Future<pw.Font> _loadFont(String googleFontsFamily,
+      {required bool bold}) async {
+    final cacheKey = '$googleFontsFamily-${bold ? 'bold' : 'regular'}';
+    if (_fontCache.containsKey(cacheKey)) return _fontCache[cacheKey]!;
+    final font = await _resolveGoogleFont(googleFontsFamily, bold: bold);
+    _fontCache[cacheKey] = font;
+    return font;
+  }
+
+  static Future<pw.Font> _resolveGoogleFont(String family,
+      {required bool bold}) {
+    switch (AppFontFamily.fromDb(family)) {
+      case AppFontFamily.courierPrime:
+        return bold
+            ? PdfGoogleFonts.courierPrimeBold()
+            : PdfGoogleFonts.courierPrimeRegular();
+      case AppFontFamily.robotoMono:
+        return bold
+            ? PdfGoogleFonts.robotoMonoBold()
+            : PdfGoogleFonts.robotoMonoRegular();
+      case AppFontFamily.roboto:
+        return bold
+            ? PdfGoogleFonts.robotoBold()
+            : PdfGoogleFonts.robotoRegular();
+      case AppFontFamily.tinos:
+        return bold
+            ? PdfGoogleFonts.tinosBold()
+            : PdfGoogleFonts.tinosRegular();
+      case AppFontFamily.notoSerif:
+        return bold
+            ? PdfGoogleFonts.notoSerifBold()
+            : PdfGoogleFonts.notoSerifRegular();
+    }
+  }
+
+  // ===========================================================
+  // TÜRKÇE METİN YARDIMCILARI
+  // ===========================================================
+
+  static String turkishUpperCase(String input) {
+    return input
+        .replaceAll('i', 'İ')
+        .replaceAll('ı', 'I')
+        .replaceAll('ğ', 'Ğ')
+        .replaceAll('ü', 'Ü')
+        .replaceAll('ş', 'Ş')
+        .replaceAll('ö', 'Ö')
+        .replaceAll('ç', 'Ç')
+        .toUpperCase();
+  }
+
+  static String _formatTurkishThousands(num value) {
+    final isNegative = value < 0;
+    final intPart = value.abs().round().toString();
+    final buffer = StringBuffer();
+    for (var i = 0; i < intPart.length; i++) {
+      final posFromEnd = intPart.length - i;
+      buffer.write(intPart[i]);
+      if (posFromEnd > 1 && posFromEnd % 3 == 1) buffer.write('.');
+    }
+    return (isNegative ? '-' : '') + buffer.toString();
+  }
+
+  static String _formatValue(FieldDefinition def, String? raw,
+      {required bool weightUnitUppercase}) {
+    if (raw == null || raw.trim().isEmpty) return '';
+    switch (def.type) {
+      case FieldValueType.datetime:
+        final dt = DateTime.tryParse(raw);
+        return dt != null ? DateFormat('dd/MM/yyyy HH:mm').format(dt) : raw;
+      case FieldValueType.date:
+        final dt = DateTime.tryParse(raw);
+        return dt != null ? DateFormat('dd/MM/yyyy').format(dt) : raw;
+      case FieldValueType.weight:
+        final n = double.tryParse(raw.replaceAll(',', '.'));
+        final unit = weightUnitUppercase ? 'KG' : 'kg';
+        return n != null ? '${_formatTurkishThousands(n)} $unit' : raw;
+      case FieldValueType.number:
+        final n = double.tryParse(raw.replaceAll(',', '.'));
+        return n != null ? _formatTurkishThousands(n) : raw;
+      case FieldValueType.text:
+        return turkishUpperCase(raw);
+    }
+  }
+
+  // ===========================================================
+  // PDF ÜRETİMİ
+  // ===========================================================
+
+  static Future<Uint8List> generateTicketPdf({
+    required Ticket ticket,
+    required CompanyProfile profile,
+    required List<TicketLayoutItem> layout,
+    required List<FieldDefinition> fieldDefinitions,
+  }) async {
+    final fieldByKey = {for (final f in fieldDefinitions) f.fieldKey: f};
+    final activeItems = layout.where((i) => i.isActive).toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+
+    final pageFormat =
+        PdfPageSizeOption.fromDb(profile.pdfPageSize) == PdfPageSizeOption.a5
+            ? PdfPageFormat.a5
+            : PdfPageFormat.a4;
+    final margin = pageFormat == PdfPageFormat.a5 ? 20.0 : 32.0;
+    final effectiveFormat = pageFormat.copyWith(
+      marginLeft: margin,
+      marginRight: margin,
+      marginTop: margin,
+      marginBottom: margin,
+    );
+
+    final headerFontBold =
+        await _loadFont(profile.headerFontFamily, bold: true);
+    final headerFontRegular =
+        await _loadFont(profile.headerFontFamily, bold: false);
+    final headerFont = profile.headerBold ? headerFontBold : headerFontRegular;
+    final bodyFontBold = await _loadFont(profile.bodyFontFamily, bold: true);
+    final bodyFontRegular =
+        await _loadFont(profile.bodyFontFamily, bold: false);
+    final bodyFont = profile.bodyBold ? bodyFontBold : bodyFontRegular;
+
+    final headerLines = profile.headerText
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    final alignment = HeaderAlignment.fromDb(profile.headerAlignment);
+    final pwAlignment = switch (alignment) {
+      HeaderAlignment.left => pw.Alignment.centerLeft,
+      HeaderAlignment.center => pw.Alignment.center,
+      HeaderAlignment.right => pw.Alignment.centerRight,
+    };
+    final textAlign = switch (alignment) {
+      HeaderAlignment.left => pw.TextAlign.left,
+      HeaderAlignment.center => pw.TextAlign.center,
+      HeaderAlignment.right => pw.TextAlign.right,
+    };
+    final crossAxis = switch (alignment) {
+      HeaderAlignment.left => pw.CrossAxisAlignment.start,
+      HeaderAlignment.center => pw.CrossAxisAlignment.center,
+      HeaderAlignment.right => pw.CrossAxisAlignment.end,
+    };
+
+    // --- Otomatik sığdırma (küçük kağıtlarda font küçültme) ---
+    final nonSpacerCount = activeItems.where((i) => !i.isSpacer).length;
+    final spacerCount = activeItems.where((i) => i.isSpacer).length;
+    final availableHeight = effectiveFormat.availableHeight;
+
+    final headerFontSize = profile.headerFontSize;
+    var bodyFontSize = profile.bodyFontSize;
+
+    double estimateTotalHeight(double headerSize, double bodySize) {
+      final headerHeight = headerLines.length * headerSize * 1.5;
+      const dividerHeight = 18.0;
+      final bodyLinesHeight = nonSpacerCount * bodySize * 1.7;
+      final spacerLinesHeight = spacerCount * bodySize * 1.1;
+      const topBottomBuffer = 24.0;
+      return headerHeight +
+          dividerHeight +
+          bodyLinesHeight +
+          spacerLinesHeight +
+          topBottomBuffer;
+    }
+
+    final estimated = estimateTotalHeight(headerFontSize, bodyFontSize);
+    var effectiveHeaderFontSize = headerFontSize;
+    if (estimated > availableHeight) {
+      final scale = availableHeight / estimated;
+      effectiveHeaderFontSize =
+          (headerFontSize * scale).clamp(9.0, headerFontSize);
+      bodyFontSize = (bodyFontSize * scale).clamp(7.0, bodyFontSize);
+    }
+
+    final activeLabels = activeItems
+        .where((i) => !i.isSpacer)
+        .map((i) => fieldByKey[i.fieldKey]?.label ?? i.fieldKey!)
+        .toList();
+    final maxLabelLen =
+        activeLabels.fold<int>(0, (max, l) => l.length > max ? l.length : max);
+    final labelColumnWidth = (maxLabelLen * bodyFontSize * 0.62) + 6;
+
+    final doc = pw.Document();
+
+    doc.addPage(
+      pw.Page(
+        pageFormat: effectiveFormat,
+        build: (context) {
+          return pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              // --- BAŞLIK (serbest metin, çok satırlı, hizalanabilir) ---
+              pw.Align(
+                alignment: pwAlignment,
+                child: pw.Column(
+                  crossAxisAlignment: crossAxis,
+                  children: [
+                    for (var i = 0; i < headerLines.length; i++) ...[
+                      if (i > 0)
+                        pw.SizedBox(height: effectiveHeaderFontSize * 0.45),
+                      pw.Text(
+                        turkishUpperCase(headerLines[i]),
+                        style: pw.TextStyle(
+                          font: headerFont,
+                          fontSize: i == 0
+                              ? effectiveHeaderFontSize
+                              : effectiveHeaderFontSize * 0.8,
+                        ),
+                        textAlign: textAlign,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              pw.SizedBox(height: effectiveHeaderFontSize * 0.8),
+
+              // --- AYIRICI ÇİZGİ ---
+              _buildDivider(
+                DividerStyle.fromDb(profile.dividerStyle),
+                effectiveFormat.availableWidth,
+                bodyFont,
+                bodyFontSize,
+              ),
+              pw.SizedBox(height: bodyFontSize * 0.9),
+
+              // --- DİNAMİK FİŞ SATIRLARI ---
+              ...activeItems.map((item) {
+                if (item.isSpacer) {
+                  return pw.SizedBox(height: bodyFontSize * 1.1);
+                }
+                final def = fieldByKey[item.fieldKey];
+                if (def == null) return pw.SizedBox.shrink();
+                final rawValue = ticket.valueOf(item.fieldKey!);
+                final formattedValue = _formatValue(
+                  def,
+                  rawValue,
+                  weightUnitUppercase: profile.weightUnitUppercase,
+                );
+                return pw.Padding(
+                  padding: pw.EdgeInsets.only(bottom: bodyFontSize * 0.55),
+                  child: pw.Row(
+                    crossAxisAlignment: pw.CrossAxisAlignment.start,
+                    children: [
+                      pw.SizedBox(
+                        width: labelColumnWidth,
+                        child: pw.Text(
+                          def.label,
+                          style: pw.TextStyle(
+                              font: bodyFont, fontSize: bodyFontSize),
+                        ),
+                      ),
+                      pw.Text(
+                        ': ',
+                        style: pw.TextStyle(
+                            font: bodyFont, fontSize: bodyFontSize),
+                      ),
+                      pw.Expanded(
+                        child: pw.Text(
+                          formattedValue,
+                          style: pw.TextStyle(
+                              font: bodyFont, fontSize: bodyFontSize),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+          );
+        },
+      ),
+    );
+
+    return doc.save();
+  }
+
+  static pw.Widget _buildDivider(
+    DividerStyle style,
+    double availableWidth,
+    pw.Font font,
+    double fontSize,
+  ) {
+    if (style == DividerStyle.solid) {
+      return pw.Container(
+        width: availableWidth,
+        height: 1.2,
+        color: PdfColors.black,
+      );
+    }
+    final char = style == DividerStyle.dotted ? '.' : '-';
+    final approxCharWidth = fontSize * 0.58;
+    final repeatCount =
+        (availableWidth / approxCharWidth).floor().clamp(10, 200);
+    return pw.Text(
+      char * repeatCount,
+      style: pw.TextStyle(font: font, fontSize: fontSize),
+      maxLines: 1,
+      overflow: pw.TextOverflow.clip,
+    );
+  }
+
+  // ===========================================================
+  // ÖNİZLEME / YAZDIRMA / PAYLAŞMA
+  // ===========================================================
+
+  static Future<void> previewAndPrint({
+    required Ticket ticket,
+    required CompanyProfile profile,
+    required List<TicketLayoutItem> layout,
+    required List<FieldDefinition> fieldDefinitions,
+  }) async {
+    final bytes = await generateTicketPdf(
+      ticket: ticket,
+      profile: profile,
+      layout: layout,
+      fieldDefinitions: fieldDefinitions,
+    );
+    await Printing.layoutPdf(
+      onLayout: (_) async => bytes,
+      name: suggestedFileName(ticket, fieldDefinitions),
+    );
+  }
+
+  static Future<void> sharePdf({
+    required Ticket ticket,
+    required CompanyProfile profile,
+    required List<TicketLayoutItem> layout,
+    required List<FieldDefinition> fieldDefinitions,
+  }) async {
+    final bytes = await generateTicketPdf(
+      ticket: ticket,
+      profile: profile,
+      layout: layout,
+      fieldDefinitions: fieldDefinitions,
+    );
+    await Printing.sharePdf(
+      bytes: bytes,
+      filename: suggestedFileName(ticket, fieldDefinitions),
+    );
+  }
+
+  static String suggestedFileName(
+      Ticket ticket, List<FieldDefinition> fieldDefinitions) {
+    final plateRaw = ticket.valueOf('plate_number') ?? '';
+    final plate = _sanitizeForFilename(plateRaw);
+
+    final entryRaw = ticket.valueOf('entry_datetime');
+    final entryDate = entryRaw != null ? DateTime.tryParse(entryRaw) : null;
+    final dateStr =
+        DateFormat('ddMMyyyy').format(entryDate ?? ticket.createdAt);
+
+    final parts = [
+      'kantar_fisi',
+      if (plate.isNotEmpty) plate,
+      dateStr,
+    ];
+    return '${parts.join('_')}.pdf';
+  }
+
+  static String _sanitizeForFilename(String input) {
+    const trMap = {
+      'ç': 'c',
+      'ğ': 'g',
+      'ı': 'i',
+      'ö': 'o',
+      'ş': 's',
+      'ü': 'u',
+      'Ç': 'C',
+      'Ğ': 'G',
+      'İ': 'I',
+      'Ö': 'O',
+      'Ş': 'S',
+      'Ü': 'U',
+    };
+    var s = input;
+    trMap.forEach((tr, en) => s = s.replaceAll(tr, en));
+    s = s.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]+'), '');
+    return s;
+  }
+}
+
+****************************************
+
+
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'providers/app_data_provider.dart';
+import 'screens/ticket_form_screen.dart';
+
+void main() {
+  runApp(const KantarFisiApp());
+}
+
+class KantarFisiApp extends StatelessWidget {
+  const KantarFisiApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ChangeNotifierProvider(
+      create: (_) => AppDataProvider(),
+      child: MaterialApp(
+        title: 'Kantar Fişi',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: Colors.brown,
+        ),
+        home: const TicketFormScreen(),
+      ),
+    );
+  }
+}
+
+
